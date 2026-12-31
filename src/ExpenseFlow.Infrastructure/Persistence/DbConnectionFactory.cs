@@ -1,7 +1,7 @@
 using System.Data.Common;
 using Microsoft.Data.SqlClient;
 
-namespace ExpenseFlow.Infrastructure.Reporting;
+namespace ExpenseFlow.Infrastructure.Persistence;
 
 /// <summary>Creates connections for queries that bypass EF Core.</summary>
 internal interface IDbConnectionFactory

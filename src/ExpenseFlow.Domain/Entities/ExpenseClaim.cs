@@ -1,4 +1,5 @@
 using ExpenseFlow.Domain.Enums;
+using ExpenseFlow.Domain.Events;
 using ExpenseFlow.Domain.Exceptions;
 
 namespace ExpenseFlow.Domain.Entities;
@@ -11,6 +12,7 @@ public sealed class ExpenseClaim
 {
     private readonly List<ExpenseLineItem> _lineItems = [];
     private readonly List<ApprovalAuditLog> _auditLogs = [];
+    private readonly List<ExpenseClaimStatusChanged> _domainEvents = [];
 
     private ExpenseClaim() { } // EF Core
 
@@ -30,6 +32,11 @@ public sealed class ExpenseClaim
 
     public IReadOnlyCollection<ExpenseLineItem> LineItems => _lineItems;
     public IReadOnlyCollection<ApprovalAuditLog> AuditLogs => _auditLogs;
+
+    /// <summary>Status changes not yet handed to the outbox. Not persisted with the claim.</summary>
+    public IReadOnlyCollection<ExpenseClaimStatusChanged> DomainEvents => _domainEvents;
+
+    public void ClearDomainEvents() => _domainEvents.Clear();
 
     /// <summary>
     /// Creates a claim in <see cref="ExpenseStatus.Submitted"/> with its line items and the
@@ -143,6 +150,8 @@ public sealed class ExpenseClaim
     private void TransitionTo(ExpenseStatus next, Guid actorUserId, string? comment, DateTime utcNow)
     {
         _auditLogs.Add(new ApprovalAuditLog(Id, actorUserId, Status, next, comment, utcNow));
+        _domainEvents.Add(new ExpenseClaimStatusChanged(
+            Id, ReferenceNumber, Status, next, actorUserId, SubmittedByUserId, DepartmentId, TotalAmount, Currency, utcNow));
         Status = next;
         UpdatedAtUtc = utcNow;
     }

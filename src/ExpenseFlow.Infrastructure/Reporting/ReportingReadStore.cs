@@ -2,6 +2,7 @@ using System.Data;
 using Dapper;
 using ExpenseFlow.Application.Reports;
 using ExpenseFlow.Domain.Enums;
+using ExpenseFlow.Infrastructure.Persistence;
 
 namespace ExpenseFlow.Infrastructure.Reporting;
 

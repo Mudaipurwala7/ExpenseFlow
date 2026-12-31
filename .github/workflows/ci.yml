@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    env:
+      DOTNET_NOLOGO: "true"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "true"
+
+    services:
+      sqlserver:
+        image: mcr.microsoft.com/mssql/server:2022-latest
+        env:
+          ACCEPT_EULA: "Y"
+          MSSQL_PID: Developer
+          # Not a secret: this server exists only for this run. The fixed part guarantees the
+          # upper case, lower case and symbol that SQL Server requires, the run id the digits.
+          MSSQL_SA_PASSWORD: Ci!Run${{ github.run_id }}x${{ github.run_attempt }}
+        ports:
+          - 1433:1433
+        # $MSSQL_SA_PASSWORD is expanded inside the container.
+        options: >-
+          --health-cmd "/opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P $MSSQL_SA_PASSWORD -Q 'SELECT 1' -b -o /dev/null"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+          --health-start-period 20s
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          global-json-file: global.json
+
+      - name: Restore
+        run: dotnet restore ExpenseFlow.slnx
+
+      - name: Build
+        run: dotnet build ExpenseFlow.slnx --no-restore -c Release
+
+      - name: Test
+        run: dotnet test --solution ExpenseFlow.slnx --no-build -c Release
+        env:
+          EXPENSEFLOW_TEST_CONNECTION_STRING: Server=localhost,1433;User Id=sa;Password=Ci!Run${{ github.run_id }}x${{ github.run_attempt }};TrustServerCertificate=True

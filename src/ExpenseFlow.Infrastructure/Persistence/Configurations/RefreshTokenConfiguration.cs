@@ -23,6 +23,12 @@ internal sealed class RefreshTokenConfiguration : IEntityTypeConfiguration<Refre
         builder.HasIndex(t => t.TokenFamilyId).HasDatabaseName("IX_RefreshTokens_TokenFamilyId");
         builder.HasIndex(t => t.UserId).HasDatabaseName("IX_RefreshTokens_UserId");
 
+        // Both serve the cleanup of old tokens.
+        builder.HasIndex(t => t.ExpiresAtUtc).HasDatabaseName("IX_RefreshTokens_ExpiresAtUtc");
+        builder.HasIndex(t => t.RevokedAtUtc)
+            .HasFilter("[RevokedAtUtc] IS NOT NULL")
+            .HasDatabaseName("IX_RefreshTokens_RevokedAtUtc");
+
         builder.HasOne<User>()
             .WithMany()
             .HasForeignKey(t => t.UserId)

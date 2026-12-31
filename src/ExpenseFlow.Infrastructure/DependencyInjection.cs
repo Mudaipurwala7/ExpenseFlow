@@ -1,8 +1,12 @@
 using ExpenseFlow.Application.Abstractions;
+using ExpenseFlow.Application.BackgroundWork;
 using ExpenseFlow.Application.Idempotency;
 using ExpenseFlow.Application.Reports;
 using ExpenseFlow.Domain.Entities;
+using ExpenseFlow.Infrastructure.BackgroundWork;
+using ExpenseFlow.Infrastructure.Cleanup;
 using ExpenseFlow.Infrastructure.Idempotency;
+using ExpenseFlow.Infrastructure.Outbox;
 using ExpenseFlow.Infrastructure.Persistence;
 using ExpenseFlow.Infrastructure.Persistence.Repositories;
 using ExpenseFlow.Infrastructure.Reporting;
@@ -53,6 +57,16 @@ public static class DependencyInjection
         services.AddSingleton<IAccessTokenIssuer, JwtAccessTokenIssuer>();
         services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
         services.AddSingleton<IPasswordService, PasswordService>();
+
+        services.AddOptions<BackgroundWorkerOptions>()
+            .Bind(configuration.GetSection(BackgroundWorkerOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+        services.AddSingleton<IOutboxMessageDispatcher, LoggingOutboxDispatcher>();
+        services.AddScoped<IOutboxBatchProcessor, OutboxBatchProcessor>();
+        services.AddScoped<IExpiredDataCleaner, ExpiredDataCleaner>();
+        services.AddHostedService<OutboxProcessorService>();
+        services.AddHostedService<ExpiredDataCleanupService>();
 
         // Opens a real connection to SQL Server on every probe.
         services.AddHealthChecks().AddDbContextCheck<AppDbContext>("sqlserver");

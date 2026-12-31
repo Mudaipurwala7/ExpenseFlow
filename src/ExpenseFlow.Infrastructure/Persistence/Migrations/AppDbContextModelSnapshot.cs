@@ -234,7 +234,14 @@ namespace ExpenseFlow.Infrastructure.Persistence.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ExpiresAtUtc")
+                        .HasDatabaseName("IX_RefreshTokens_ExpiresAtUtc");
+
                     b.HasIndex("ReplacedByTokenId");
+
+                    b.HasIndex("RevokedAtUtc")
+                        .HasDatabaseName("IX_RefreshTokens_RevokedAtUtc")
+                        .HasFilter("[RevokedAtUtc] IS NOT NULL");
 
                     b.HasIndex("TokenFamilyId")
                         .HasDatabaseName("IX_RefreshTokens_TokenFamilyId");
@@ -342,6 +349,59 @@ namespace ExpenseFlow.Infrastructure.Persistence.Migrations
                         .HasDatabaseName("UX_IdempotencyRecords_UserId_RouteKey_IdempotencyKey");
 
                     b.ToTable("IdempotencyRecords", (string)null);
+                });
+
+            modelBuilder.Entity("ExpenseFlow.Infrastructure.Outbox.OutboxMessage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("AggregateId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AttemptCount")
+                        .HasColumnType("int")
+                        .HasDefaultValue(0);
+
+                    b.Property<DateTime?>("DeadLetteredAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("EventType")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<string>("LastError")
+                        .HasMaxLength(2000)
+                        .HasColumnType("nvarchar(2000)");
+
+                    b.Property<DateTime>("NextAttemptAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("OccurredAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Payload")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime?>("ProcessedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("AggregateId")
+                        .HasDatabaseName("IX_OutboxMessages_AggregateId");
+
+                    b.HasIndex("ProcessedAtUtc")
+                        .HasDatabaseName("IX_OutboxMessages_ProcessedAtUtc")
+                        .HasFilter("[ProcessedAtUtc] IS NOT NULL");
+
+                    b.HasIndex("NextAttemptAtUtc", "OccurredAtUtc")
+                        .HasDatabaseName("IX_OutboxMessages_Pending")
+                        .HasFilter("[ProcessedAtUtc] IS NULL AND [DeadLetteredAtUtc] IS NULL");
+
+                    b.ToTable("OutboxMessages", (string)null);
                 });
 
             modelBuilder.Entity("ExpenseFlow.Domain.Entities.ApprovalAuditLog", b =>

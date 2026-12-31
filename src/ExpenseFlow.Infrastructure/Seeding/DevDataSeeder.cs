@@ -137,6 +137,12 @@ public sealed class DevDataSeeder(
             return;
         }
 
+        // Sample claims are backdated and fictional; nobody should be notified about them.
+        foreach (var entry in db.ChangeTracker.Entries<ExpenseClaim>())
+        {
+            entry.Entity.ClearDomainEvents();
+        }
+
         await db.SaveChangesAsync(cancellationToken);
         logger.LogInformation("Seeded {Count} development rows (departments, users, claims) and set {Passwords} passwords.", added, passwordsSet);
 

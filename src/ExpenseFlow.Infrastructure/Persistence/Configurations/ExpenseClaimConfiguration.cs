@@ -19,6 +19,7 @@ internal sealed class ExpenseClaimConfiguration : IEntityTypeConfiguration<Expen
         builder.Property(c => c.TotalAmount).HasPrecision(18, 2);
         builder.Property(c => c.Currency).HasColumnType("char(3)").IsRequired();
         builder.Property(c => c.RowVersion).IsRowVersion();
+        builder.Ignore(c => c.DomainEvents);
 
         builder.HasIndex(c => c.ReferenceNumber).IsUnique().HasDatabaseName("UX_ExpenseClaims_ReferenceNumber");
 

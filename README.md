@@ -1,29 +1,44 @@
 # ExpenseFlow
 
+[![CI](https://github.com/Mudaipurwala7/ExpenseFlow/actions/workflows/ci.yml/badge.svg)](https://github.com/Mudaipurwala7/ExpenseFlow/actions/workflows/ci.yml)
+
 Expense claims and approval workflow Web API built with **.NET 10 (LTS)**, **EF Core 10** and **SQL Server 2022**, structured as Clean Architecture.
 
-**Status: Milestone 3** — idempotent claim submission and stored-procedure reports, on top of JWT authentication, the approval workflow and optimistic concurrency.
+**Status: all 4 milestones complete** — see the [roadmap](#roadmap).
 
 ## Architecture
 
 ```
 src/
   ExpenseFlow.Domain          Entities, enums, invariants. No package or project references.
-  ExpenseFlow.Application     DTOs, validation, services, Result<T>, persistence interfaces. No EF Core or Dapper.
-  ExpenseFlow.Infrastructure  EF Core DbContext, migrations, repositories, Dapper reports, idempotency store, dev seeder.
+  ExpenseFlow.Application     DTOs, validation, services, Result<T>, persistence and background-work interfaces. No EF Core or Dapper.
+  ExpenseFlow.Infrastructure  EF Core DbContext, migrations, repositories, Dapper queries, idempotency store, outbox, background workers, dev seeder.
   ExpenseFlow.Api             Controllers, DI wiring, ProblemDetails error handling, OpenAPI + Scalar, health check.
 tests/
-  ExpenseFlow.IntegrationTests   xUnit v3 project, wired to the API, no tests yet.
+  ExpenseFlow.IntegrationTests   xUnit v3 tests of the whole API against a real SQL Server.
 ```
 
 Dependencies point inwards: `Api → Infrastructure → Application → Domain`.
+
+How a submitted claim travels through the system:
+
+```
+POST /api/expenses ─► ExpenseClaimService ─► ExpenseClaim (domain rules, records an event)
+                                                  │
+                       one SQL Server transaction ▼
+        claim + line items + audit row + outbox message (+ idempotency record)
+                                                  │
+              OutboxProcessorService (background) ▼
+                     IOutboxMessageDispatcher ─► log entry today; email, webhook or broker later
+```
 
 A few decisions worth knowing about:
 
 - **Totals are never trusted from the client.** `ExpenseClaim.Submit` computes `TotalAmount` from the line items; a `totalAmount` in the request body is ignored.
 - **One transaction per submission.** The claim, its line items and the first audit row are written by a single `SaveChanges`.
 - **Reference numbers** (`EXP-2026-0001`) come from a SQL Server sequence, so concurrent requests can never get the same number. Numbers may have gaps and do not restart each year.
-- **EF Core for the workflow, Dapper for reports.** The reports are T-SQL stored procedures (CTEs, window functions) deployed by an EF Core migration and called through Dapper.
+- **EF Core for the workflow, Dapper for set-based SQL.** Claims are loaded, changed and saved as aggregates, where change tracking and `rowversion` checks pay off. The reports (stored procedures with CTEs and window functions), outbox claiming and cleanup are plain T-SQL, called through Dapper. EF Core migrations own the whole schema, including the procedures.
+- **Events cannot get lost or be made up.** Each status change saves its outbox message in the same transaction, so there is never a claim without its event or an event without its claim.
 - **Reads are projections.** List and detail queries use `AsNoTracking()` and `Select(...)` straight to DTOs.
 - **Errors are RFC 7807** `application/problem+json`, including 401/403 and validation errors keyed by field path. A `code` field tells apart errors that share a status.
 - **Approval rules live in the domain.** `ExpenseClaim` checks role, department, self-approval and status itself; the API policies are only the first gate.
@@ -143,7 +158,7 @@ Send an `Idempotency-Key` header (1–128 characters, for example a UUID) with `
 - Content is compared by meaning: JSON formatting, `usd` or `USD`, and `100.5` or `100.50` make no difference. Line item order does.
 - A replay shows the claim as it was when created. Fetch the claim to see its current status.
 - Requests that fail validation or crash do not use up the key. If the server itself dies mid-request, the key is free again after 2 minutes.
-- Expired rows are replaced when their key is reused, but nothing deletes the others yet.
+- Expired records are deleted by the [cleanup worker](#background-workers).
 
 ## Reports
 
@@ -152,6 +167,35 @@ Managers get their own department; asking for another returns `403`. Finance adm
 **Department spend** counts claims in the UTC month they were created in. Currencies are never added together: each department has one row per currency. `remainingBudget` and `budgetUtilizationPct` are filled only in the row that matches the department's `BudgetCurrency` (default `USD`) and are `null` elsewhere.
 
 **Aging queue** shows how long each open claim has waited since it was created, with its position in the department's queue and a bucket: `0-24h`, `1-3d`, `3-7d` or `7d+`.
+
+## Background workers
+
+Both run inside the API and are safe with several instances.
+
+**Outbox.** Every submission, approval and rejection writes a message: `ExpenseClaimSubmitted`, `ExpenseClaimManagerApproved`, `ExpenseClaimFinanceApproved` or `ExpenseClaimRejected`. The worker claims due messages in batches (`UPDLOCK, READPAST, ROWLOCK`) and hands them to `IOutboxMessageDispatcher`. The default one writes a log entry; register your own to send email, call a webhook or publish to a broker.
+
+- A failed delivery is retried after 30 s, 1 min, 2 min and 4 min. After 5 attempts the message is dead-lettered: `DeadLetteredAtUtc` is set and `LastError` says why.
+- If an instance dies during a delivery, the message becomes available again after 2 minutes. The attempt counts, so a message that crashes the process cannot do so forever.
+- Delivery is **at least once**. Receivers should ignore a message `Id` they have already handled, and use `occurredAtUtc` if order matters.
+
+To retry dead-lettered messages after fixing the cause:
+
+```sql
+UPDATE dbo.OutboxMessages
+SET DeadLetteredAtUtc = NULL, AttemptCount = 0, NextAttemptAtUtc = SYSUTCDATETIME()
+WHERE DeadLetteredAtUtc IS NOT NULL;
+```
+
+**Cleanup.** Once an hour, in small batches, deletes:
+
+| Data | Deleted |
+|---|---|
+| Idempotency records | when they expire |
+| Refresh tokens | 7 days after they expired or were revoked |
+| Delivered outbox messages | after 30 days |
+| Dead-lettered outbox messages | never |
+
+Intervals, batch sizes, retry and retention are set under `BackgroundWorkers` in `appsettings.json`. `BackgroundWorkers:Enabled = false` turns both workers off; messages are still written and wait.
 
 ## Database
 
@@ -169,13 +213,31 @@ docker compose down -v
 
 ## Tests
 
+The integration tests run the real API against a real SQL Server 2022, because sequences, `rowversion`, collations, locking hints and stored procedures cannot be tested with an in-memory database. With the container from [Setup](#setup) running:
+
 ```powershell
 dotnet test --solution ExpenseFlow.slnx
 ```
 
+Each run creates its own database, `ExpenseFlow_IntegrationTests_<random>`, and drops it at the end. Your `ExpenseFlow` database is never used. If the API is running, add `-c Release`, because it locks the Debug build.
+
+The server and login come from the first of these that exists:
+
+1. The environment variable `EXPENSEFLOW_TEST_CONNECTION_STRING`. A database name in it is ignored.
+2. `MSSQL_SA_PASSWORD` in `.env`, with `localhost,14333`.
+3. The API's user-secrets.
+
+If a run is killed, its database stays behind. This lists leftovers; drop them with `DROP DATABASE [name]`:
+
+```sql
+SELECT name FROM sys.databases WHERE name LIKE 'ExpenseFlow[_]IntegrationTests[_]%';
+```
+
+[GitHub Actions](.github/workflows/ci.yml) builds and runs the same suite on every pull request and every push to `main`, with SQL Server as a service container.
+
 ## Roadmap
 
-- **Milestone 1** — foundation, schema, submit/list/read claims
-- **Milestone 2** — JWT authentication, role-based access, approval workflow, optimistic concurrency
-- **Milestone 3** — idempotency for writes, stored-procedure reports with Dapper *(this milestone)*
-- **Milestone 4** — outbox and background workers
+- ✅ **Milestone 1** — foundation, schema, submit/list/read claims
+- ✅ **Milestone 2** — JWT authentication, role-based access, approval workflow, optimistic concurrency
+- ✅ **Milestone 3** — idempotency for writes, stored-procedure reports with Dapper
+- ✅ **Milestone 4** — transactional outbox, cleanup worker, integration tests, CI
