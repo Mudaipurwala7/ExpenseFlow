@@ -1,14 +1,18 @@
 using ExpenseFlow.Application.Abstractions;
+using ExpenseFlow.Application.Idempotency;
+using ExpenseFlow.Application.Reports;
 using ExpenseFlow.Domain.Entities;
-using ExpenseFlow.Infrastructure.Persistence.Repositories;
+using ExpenseFlow.Infrastructure.Idempotency;
 using ExpenseFlow.Infrastructure.Persistence;
+using ExpenseFlow.Infrastructure.Persistence.Repositories;
+using ExpenseFlow.Infrastructure.Reporting;
 using ExpenseFlow.Infrastructure.Security;
 using ExpenseFlow.Infrastructure.Seeding;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace ExpenseFlow.Infrastructure;
 
@@ -36,6 +40,9 @@ public static class DependencyInjection
         services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
         services.AddScoped<IExpenseClaimReadStore, ExpenseClaimReadStore>();
         services.AddScoped<IReferenceNumberGenerator, ReferenceNumberGenerator>();
+        services.AddScoped<IIdempotencyStore, IdempotencyStore>();
+        services.AddSingleton<IDbConnectionFactory>(new SqlConnectionFactory(connectionString));
+        services.AddScoped<IReportingReadStore, ReportingReadStore>();
         services.AddScoped<DevDataSeeder>();
 
         // Checked at start-up, so a missing or short key fails there and not on the first login.

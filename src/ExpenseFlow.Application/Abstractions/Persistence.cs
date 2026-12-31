@@ -10,6 +10,14 @@ public interface IUnitOfWork
 {
     /// <exception cref="ConcurrencyConflictException">A saved row was changed in the meantime.</exception>
     Task SaveChangesAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Runs several saves in one database transaction. Commits when the operation returns and
+    /// rolls everything back when it throws.
+    /// </summary>
+    Task<T> ExecuteInTransactionAsync<T>(
+        Func<CancellationToken, Task<T>> operation,
+        CancellationToken cancellationToken = default);
 }
 
 public interface IExpenseClaimRepository

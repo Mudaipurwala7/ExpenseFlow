@@ -16,6 +16,7 @@ internal sealed class DepartmentConfiguration : IEntityTypeConfiguration<Departm
         builder.Property(d => d.Name).HasMaxLength(100).IsRequired();
         builder.Property(d => d.Code).HasMaxLength(20).IsRequired();
         builder.Property(d => d.MonthlyBudget).HasPrecision(18, 2);
+        builder.Property(d => d.BudgetCurrency).HasColumnType("char(3)").HasDefaultValue("USD").IsRequired();
 
         builder.HasIndex(d => d.Code).IsUnique().HasDatabaseName("UX_Departments_Code");
     }

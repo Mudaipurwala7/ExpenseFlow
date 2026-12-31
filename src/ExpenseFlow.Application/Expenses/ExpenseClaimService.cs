@@ -1,5 +1,6 @@
 using ExpenseFlow.Application.Abstractions;
 using ExpenseFlow.Application.Common;
+using ExpenseFlow.Application.Idempotency;
 using ExpenseFlow.Domain.Entities;
 using FluentValidation;
 
@@ -8,6 +9,19 @@ namespace ExpenseFlow.Application.Expenses;
 public interface IExpenseClaimService
 {
     Task<Result<ExpenseClaimDetailDto>> CreateAsync(CreateExpenseClaimRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Creates a claim at most once per key. A repeated request gets the first response again.
+    /// </summary>
+    /// <param name="request">The claim to create.</param>
+    /// <param name="idempotencyKey">A key accepted by <see cref="IdempotencyKey.Parse"/>.</param>
+    /// <param name="render">Turns the created claim into the HTTP response to send and store.</param>
+    /// <param name="cancellationToken">Request cancellation.</param>
+    Task<Result<IdempotentResponse>> CreateIdempotentAsync(
+        CreateExpenseClaimRequest request,
+        string idempotencyKey,
+        Func<ExpenseClaimDetailDto, StoredResponse> render,
+        CancellationToken cancellationToken = default);
 
     Task<PagedResult<ExpenseClaimSummaryDto>> ListAsync(ExpenseListQuery query, CancellationToken cancellationToken = default);
 
@@ -27,11 +41,17 @@ public sealed class ExpenseClaimService(
     ICurrentUser currentUser,
     IReferenceNumberGenerator referenceNumbers,
     IUnitOfWork unitOfWork,
+    IdempotencyExecutor idempotency,
     IValidator<CreateExpenseClaimRequest> createValidator,
     IValidator<ApproveClaimRequest> approveValidator,
     IValidator<RejectClaimRequest> rejectValidator,
     TimeProvider timeProvider) : IExpenseClaimService
 {
+    private const string CreateRouteKey = "POST /api/expenses";
+
+    private static readonly Error UnknownUser =
+        Error.Unauthorized("unknown_user", "The authenticated user no longer exists.");
+
     private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
 
     public async Task<Result<ExpenseClaimDetailDto>> CreateAsync(
@@ -41,11 +61,35 @@ public sealed class ExpenseClaimService(
         if (await createValidator.CheckAsync(request, cancellationToken) is { } invalid) return invalid;
 
         var submitter = await users.GetByIdAsync(currentUser.UserId, cancellationToken);
-        if (submitter is null)
-        {
-            return Error.Unauthorized("unknown_user", "The authenticated user no longer exists.");
-        }
+        if (submitter is null) return UnknownUser;
 
+        return await CreateClaimAsync(request, submitter, cancellationToken);
+    }
+
+    public async Task<Result<IdempotentResponse>> CreateIdempotentAsync(
+        CreateExpenseClaimRequest request,
+        string idempotencyKey,
+        Func<ExpenseClaimDetailDto, StoredResponse> render,
+        CancellationToken cancellationToken = default)
+    {
+        // Rejected requests must not use up the key, so these checks come before claiming it.
+        if (await createValidator.CheckAsync(request, cancellationToken) is { } invalid) return invalid;
+
+        var submitter = await users.GetByIdAsync(currentUser.UserId, cancellationToken);
+        if (submitter is null) return UnknownUser;
+
+        return await idempotency.ExecuteAsync(
+            new IdempotencyScope(submitter.Id, CreateRouteKey, idempotencyKey),
+            CreateExpenseRequestHash.Compute(request),
+            async ct => render(await CreateClaimAsync(request, submitter, ct)),
+            cancellationToken);
+    }
+
+    private async Task<ExpenseClaimDetailDto> CreateClaimAsync(
+        CreateExpenseClaimRequest request,
+        User submitter,
+        CancellationToken cancellationToken)
+    {
         var lineItems = request.LineItems!
             .Select(i => new NewLineItem(i.Category!.Value, i.Description!, i.Amount, i.ExpenseDate!.Value))
             .ToArray();
