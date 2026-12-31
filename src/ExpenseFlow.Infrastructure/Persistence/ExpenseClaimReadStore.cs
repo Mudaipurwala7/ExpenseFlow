@@ -13,6 +13,7 @@ namespace ExpenseFlow.Infrastructure.Persistence;
 internal sealed class ExpenseClaimReadStore(AppDbContext db) : IExpenseClaimReadStore
 {
     public async Task<PagedResult<ExpenseClaimSummaryDto>> ListAsync(
+        ClaimReadScope scope,
         ExpenseStatus? status,
         Guid? departmentId,
         int page,
@@ -20,6 +21,10 @@ internal sealed class ExpenseClaimReadStore(AppDbContext db) : IExpenseClaimRead
         CancellationToken cancellationToken = default)
     {
         var query = db.ExpenseClaims.AsNoTracking();
+
+        // Authorization first: what the caller may see, then the filters they asked for.
+        if (scope.SubmittedByUserId is { } submitterId) query = query.Where(c => c.SubmittedByUserId == submitterId);
+        if (scope.DepartmentId is { } scopedDepartmentId) query = query.Where(c => c.DepartmentId == scopedDepartmentId);
 
         if (departmentId is not null) query = query.Where(c => c.DepartmentId == departmentId);
         if (status is not null) query = query.Where(c => c.Status == status);

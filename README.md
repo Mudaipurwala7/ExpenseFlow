@@ -2,7 +2,7 @@
 
 Expense claims and approval workflow Web API built with **.NET 10 (LTS)**, **EF Core 10** and **SQL Server 2022**, structured as Clean Architecture.
 
-**Status: Milestone 1** — foundation and the first vertical slice (submit, list and read expense claims).
+**Status: Milestone 2** — JWT authentication with refresh token rotation, role-based access, the approval workflow and optimistic concurrency.
 
 ## Architecture
 
@@ -24,7 +24,8 @@ A few decisions worth knowing about:
 - **One transaction per submission.** The claim, its line items and the first audit row are written by a single `SaveChanges`.
 - **Reference numbers** (`EXP-2026-0001`) come from a SQL Server sequence, so concurrent requests can never get the same number. Numbers may have gaps and do not restart each year.
 - **Reads are projections.** List and detail queries use `AsNoTracking()` and `Select(...)` straight to DTOs.
-- **Errors are RFC 7807** `application/problem+json`, including validation errors keyed by field path.
+- **Errors are RFC 7807** `application/problem+json`, including 401/403 and validation errors keyed by field path. A `code` field tells apart errors that share a status.
+- **Approval rules live in the domain.** `ExpenseClaim` checks role, department, self-approval and status itself; the API policies are only the first gate.
 - **Delete behavior:** only `ExpenseClaim → ExpenseLineItems` cascades. Every other foreign key is `Restrict`, which avoids SQL Server's multiple-cascade-path error and keeps audit rows from being deleted with a claim.
 
 ## Prerequisites
@@ -45,16 +46,23 @@ docker inspect -f "{{.State.Health.Status}}" expenseflow-sql    # wait for "heal
 # 3. Give the API its connection string (stored in user-secrets, outside the repo)
 dotnet user-secrets set "ConnectionStrings:ExpenseFlow" "Server=localhost,14333;Database=ExpenseFlow;User Id=sa;Password=<password from .env>;TrustServerCertificate=True;Connect Timeout=5" --project src/ExpenseFlow.Api
 
-# 4. Restore tools, build, create the database
+# 4. Create a JWT signing key (also user-secrets; at least 32 bytes)
+$bytes = New-Object byte[] 48
+[Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+dotnet user-secrets set "Jwt:SigningKey" ([Convert]::ToBase64String($bytes)) --project src/ExpenseFlow.Api
+dotnet user-secrets set "Jwt:Issuer" "https://localhost/expenseflow" --project src/ExpenseFlow.Api
+dotnet user-secrets set "Jwt:Audience" "expenseflow-api" --project src/ExpenseFlow.Api
+
+# 5. Restore tools, build, create the database
 dotnet tool restore
 dotnet build ExpenseFlow.slnx
 dotnet ef database update -p src/ExpenseFlow.Infrastructure -s src/ExpenseFlow.Api
 
-# 5. Run
+# 6. Run
 dotnet run --project src/ExpenseFlow.Api
 ```
 
-The API listens on **http://localhost:5080**. In the Development environment it also applies pending migrations on start-up and seeds 2 departments, 3 users and 3 sample claims. Seeding is idempotent.
+The API listens on **http://localhost:5080**. In the Development environment it also applies pending migrations on start-up and seeds 2 departments, 4 users and 3 sample claims. Seeding is idempotent.
 
 | URL | What |
 |---|---|
@@ -64,29 +72,56 @@ The API listens on **http://localhost:5080**. In the Development environment it 
 
 To connect with SSMS or Azure Data Studio: server `localhost,14333`, login `sa`, the password from `.env`, "Trust server certificate" on.
 
-## Endpoints
+## Signing in
 
-| Method | Route | Description |
+Seeded users, Development only. All share the password `Dev_Passw0rd!`.
+
+| Email | Role | Department |
 |---|---|---|
-| `POST` | `/api/expenses` | Submit a claim. `201 Created` with a `Location` header, or `400` with field errors. |
-| `GET` | `/api/expenses` | List claims, newest first. Query: `status`, `departmentId`, `page` (default 1), `pageSize` (default 20, max 100). |
-| `GET` | `/api/expenses/{id}` | One claim with line items and audit trail, or `404`. |
+| `emma.employee@expenseflow.local` | Employee | ENG |
+| `marcus.manager@expenseflow.local` | Manager | ENG |
+| `frank.manager@expenseflow.local` | Manager | FIN |
+| `fiona.finance@expenseflow.local` | FinanceAdmin | FIN |
 
-Example, using the seeded employee:
+In Scalar, call `POST /api/auth/login`, copy `accessToken` and paste it into the Bearer field. From PowerShell:
 
 ```powershell
-curl.exe -i -X POST http://localhost:5080/api/expenses -H "Content-Type: application/json" -d '{\"submittedByUserId\":\"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1\",\"title\":\"Client visit\",\"currency\":\"USD\",\"lineItems\":[{\"category\":\"Travel\",\"description\":\"Train\",\"amount\":120.50,\"expenseDate\":\"2026-12-20\"}]}'
+$login = @{ email = "emma.employee@expenseflow.local"; password = "Dev_Passw0rd!" } | ConvertTo-Json
+$tokens = Invoke-RestMethod http://localhost:5080/api/auth/login -Method Post -ContentType "application/json" -Body $login
+Invoke-RestMethod http://localhost:5080/api/expenses -Headers @{ Authorization = "Bearer $($tokens.accessToken)" }
 ```
 
-Until authentication arrives in Milestone 2, the submitting user is named in the request body. The claim is filed under that user's department.
+How tokens behave:
 
-Seeded users:
+- Access tokens last 15 minutes and are stateless. Logout and role or department changes do not affect ones already issued.
+- Refresh tokens last 7 days and work once; each refresh returns a new one. Only their SHA-256 hash is stored.
+- Using a refresh token twice revokes the whole session, including the newest token. This also applies to two refreshes sent in parallel, so clients should refresh one at a time.
 
-| Role | Id |
-|---|---|
-| Employee | `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1` |
-| Manager | `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2` |
-| FinanceAdmin | `aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3` |
+## Endpoints
+
+| Method | Route | Who | Description |
+|---|---|---|---|
+| `POST` | `/api/auth/login` | anyone | Returns an access token and a refresh token. |
+| `POST` | `/api/auth/refresh` | anyone | Exchanges a refresh token for a new pair. |
+| `POST` | `/api/auth/logout` | signed in | Revokes one of your refresh tokens. Always `204`. |
+| `POST` | `/api/expenses` | signed in | Submits a claim for yourself, in your department. |
+| `GET` | `/api/expenses` | signed in | Lists the claims you may see, newest first. Query: `status`, `departmentId`, `page` (default 1), `pageSize` (default 20, max 100). |
+| `GET` | `/api/expenses/{id}` | signed in | One claim with line items and audit trail. `403` if it is outside your scope. |
+| `POST` | `/api/expenses/{id}/manager-approve` | Manager | `Submitted` → `ManagerApproved`, own department only. |
+| `POST` | `/api/expenses/{id}/finance-approve` | FinanceAdmin | `ManagerApproved` → `FinanceApproved`. |
+| `POST` | `/api/expenses/{id}/reject` | Manager, FinanceAdmin | → `Rejected`; `comment` required. Managers: `Submitted` claims of their department. Finance admins: also `ManagerApproved`. |
+
+Employees see their own claims, managers those of their department, finance admins all of them.
+
+Approve and reject take the `rowVersion` last read with the claim:
+
+```json
+{ "rowVersion": "AAAAAAAAB9Q=", "comment": "Receipts checked" }
+```
+
+If the claim has changed since, the response is `409` with code `concurrency_conflict`. If its status does not allow the step, it is `409` with code `invalid_state_transition`.
+
+**Nobody can approve or reject their own claim.** Manager approval also has to come from the claim's department, so a claim submitted by a department's only manager cannot be approved until that department has a second manager. A finance admin can still reject it.
 
 Categories: `Travel`, `Meals`, `Accommodation`, `Supplies`, `Software`, `Training`, `Other`.
 
@@ -112,7 +147,7 @@ dotnet test --solution ExpenseFlow.slnx
 
 ## Roadmap
 
-- **Milestone 1** — foundation, schema, submit/list/read claims *(this milestone)*
-- **Milestone 2** — JWT authentication and role-based approval endpoints
+- **Milestone 1** — foundation, schema, submit/list/read claims
+- **Milestone 2** — JWT authentication, role-based access, approval workflow, optimistic concurrency *(this milestone)*
 - **Milestone 3** — idempotency for writes, reporting queries with Dapper
 - **Milestone 4** — outbox and background workers

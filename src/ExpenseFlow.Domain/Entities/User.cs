@@ -25,4 +25,13 @@ public sealed class User
     public UserRole Role { get; private set; }
     public Guid DepartmentId { get; private set; }
     public Department Department { get; private set; } = null!;
+
+    /// <summary>PBKDF2 hash. Null means no password has been set, so the user cannot log in.</summary>
+    public string? PasswordHash { get; private set; }
+
+    public void SetPasswordHash(string passwordHash)
+    {
+        if (string.IsNullOrWhiteSpace(passwordHash)) throw new DomainException("Password hash is required.");
+        PasswordHash = passwordHash;
+    }
 }

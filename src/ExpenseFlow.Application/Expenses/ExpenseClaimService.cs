@@ -1,6 +1,7 @@
 using ExpenseFlow.Application.Abstractions;
 using ExpenseFlow.Application.Common;
 using ExpenseFlow.Domain.Entities;
+using FluentValidation;
 
 namespace ExpenseFlow.Application.Expenses;
 
@@ -11,32 +12,38 @@ public interface IExpenseClaimService
     Task<PagedResult<ExpenseClaimSummaryDto>> ListAsync(ExpenseListQuery query, CancellationToken cancellationToken = default);
 
     Task<Result<ExpenseClaimDetailDto>> GetByIdAsync(Guid id, CancellationToken cancellationToken = default);
+
+    Task<Result<ExpenseClaimDetailDto>> ManagerApproveAsync(Guid id, ApproveClaimRequest request, CancellationToken cancellationToken = default);
+
+    Task<Result<ExpenseClaimDetailDto>> FinanceApproveAsync(Guid id, ApproveClaimRequest request, CancellationToken cancellationToken = default);
+
+    Task<Result<ExpenseClaimDetailDto>> RejectAsync(Guid id, RejectClaimRequest request, CancellationToken cancellationToken = default);
 }
 
 public sealed class ExpenseClaimService(
     IExpenseClaimRepository claims,
     IExpenseClaimReadStore readStore,
     IUserRepository users,
+    ICurrentUser currentUser,
     IReferenceNumberGenerator referenceNumbers,
     IUnitOfWork unitOfWork,
+    IValidator<CreateExpenseClaimRequest> createValidator,
+    IValidator<ApproveClaimRequest> approveValidator,
+    IValidator<RejectClaimRequest> rejectValidator,
     TimeProvider timeProvider) : IExpenseClaimService
 {
+    private DateTime UtcNow => timeProvider.GetUtcNow().UtcDateTime;
+
     public async Task<Result<ExpenseClaimDetailDto>> CreateAsync(
         CreateExpenseClaimRequest request,
         CancellationToken cancellationToken = default)
     {
-        var utcNow = timeProvider.GetUtcNow().UtcDateTime;
+        if (await createValidator.CheckAsync(request, cancellationToken) is { } invalid) return invalid;
 
-        var errors = CreateExpenseClaimValidator.Validate(request, DateOnly.FromDateTime(utcNow));
-        if (errors.Count > 0)
-        {
-            return Error.Validation(errors);
-        }
-
-        var submitter = await users.GetByIdAsync(request.SubmittedByUserId, cancellationToken);
+        var submitter = await users.GetByIdAsync(currentUser.UserId, cancellationToken);
         if (submitter is null)
         {
-            return Error.Validation("submittedByUserId", "No user exists with this id.");
+            return Error.Unauthorized("unknown_user", "The authenticated user no longer exists.");
         }
 
         var lineItems = request.LineItems!
@@ -45,8 +52,8 @@ public sealed class ExpenseClaimService(
 
         var referenceNumber = await referenceNumbers.NextAsync(cancellationToken);
 
-        // The department comes from the submitter and the total from the line items;
-        // neither is accepted from the client.
+        // Submitter and department come from the authenticated user's record and the total from
+        // the line items; none of them is accepted from the client.
         var claim = ExpenseClaim.Submit(
             referenceNumber,
             submitter.Id,
@@ -54,7 +61,7 @@ public sealed class ExpenseClaimService(
             request.Title!,
             request.Currency!,
             lineItems,
-            utcNow);
+            UtcNow);
 
         claims.Add(claim);
 
@@ -62,8 +69,7 @@ public sealed class ExpenseClaimService(
         // which EF Core wraps in a single database transaction.
         await unitOfWork.SaveChangesAsync(cancellationToken);
 
-        var created = await readStore.GetDetailAsync(claim.Id, cancellationToken);
-        return created!;
+        return (await readStore.GetDetailAsync(claim.Id, cancellationToken))!;
     }
 
     public Task<PagedResult<ExpenseClaimSummaryDto>> ListAsync(
@@ -72,15 +78,73 @@ public sealed class ExpenseClaimService(
     {
         var page = Math.Max(query.Page, 1);
         var pageSize = Math.Clamp(query.PageSize, 1, ExpenseListQuery.MaxPageSize);
+        var scope = ClaimReadScope.For(currentUser.ToActor());
 
-        return readStore.ListAsync(query.Status, query.DepartmentId, page, pageSize, cancellationToken);
+        return readStore.ListAsync(scope, query.Status, query.DepartmentId, page, pageSize, cancellationToken);
     }
 
     public async Task<Result<ExpenseClaimDetailDto>> GetByIdAsync(Guid id, CancellationToken cancellationToken = default)
     {
         var claim = await readStore.GetDetailAsync(id, cancellationToken);
-        return claim is null
-            ? Error.NotFound("expense_claim_not_found", $"Expense claim '{id}' was not found.")
-            : claim;
+        if (claim is null) return ClaimNotFound(id);
+
+        return ClaimReadScope.For(currentUser.ToActor()).Includes(claim.SubmittedBy.Id, claim.Department.Id)
+            ? claim
+            : Error.Forbidden("claim_out_of_scope", "You do not have access to this expense claim.");
     }
+
+    public async Task<Result<ExpenseClaimDetailDto>> ManagerApproveAsync(
+        Guid id,
+        ApproveClaimRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (await approveValidator.CheckAsync(request, cancellationToken) is { } invalid) return invalid;
+
+        return await TransitionAsync(
+            id, request.RowVersion!, claim => claim.ManagerApprove(currentUser.ToActor(), request.Comment, UtcNow), cancellationToken);
+    }
+
+    public async Task<Result<ExpenseClaimDetailDto>> FinanceApproveAsync(
+        Guid id,
+        ApproveClaimRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (await approveValidator.CheckAsync(request, cancellationToken) is { } invalid) return invalid;
+
+        return await TransitionAsync(
+            id, request.RowVersion!, claim => claim.FinanceApprove(currentUser.ToActor(), request.Comment, UtcNow), cancellationToken);
+    }
+
+    public async Task<Result<ExpenseClaimDetailDto>> RejectAsync(
+        Guid id,
+        RejectClaimRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        if (await rejectValidator.CheckAsync(request, cancellationToken) is { } invalid) return invalid;
+
+        return await TransitionAsync(
+            id, request.RowVersion!, claim => claim.Reject(currentUser.ToActor(), request.Comment!, UtcNow), cancellationToken);
+    }
+
+    /// <summary>
+    /// Loads the claim, applies a domain transition and saves. Rule violations and stale row
+    /// versions surface as exceptions that the API's exception handler maps to 403 and 409.
+    /// </summary>
+    private async Task<Result<ExpenseClaimDetailDto>> TransitionAsync(
+        Guid id,
+        string rowVersion,
+        Action<ExpenseClaim> transition,
+        CancellationToken cancellationToken)
+    {
+        var claim = await claims.GetForUpdateAsync(id, Convert.FromBase64String(rowVersion), cancellationToken);
+        if (claim is null) return ClaimNotFound(id);
+
+        transition(claim);
+        await unitOfWork.SaveChangesAsync(cancellationToken);
+
+        return (await readStore.GetDetailAsync(id, cancellationToken))!;
+    }
+
+    private static Error ClaimNotFound(Guid id) =>
+        Error.NotFound("expense_claim_not_found", $"Expense claim '{id}' was not found.");
 }

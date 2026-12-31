@@ -1,11 +1,14 @@
 using ExpenseFlow.Application.Abstractions;
-using ExpenseFlow.Infrastructure.Persistence;
+using ExpenseFlow.Domain.Entities;
 using ExpenseFlow.Infrastructure.Persistence.Repositories;
+using ExpenseFlow.Infrastructure.Persistence;
+using ExpenseFlow.Infrastructure.Security;
 using ExpenseFlow.Infrastructure.Seeding;
+using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace ExpenseFlow.Infrastructure;
 
@@ -30,9 +33,19 @@ public static class DependencyInjection
         services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<AppDbContext>());
         services.AddScoped<IExpenseClaimRepository, ExpenseClaimRepository>();
         services.AddScoped<IUserRepository, UserRepository>();
+        services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
         services.AddScoped<IExpenseClaimReadStore, ExpenseClaimReadStore>();
         services.AddScoped<IReferenceNumberGenerator, ReferenceNumberGenerator>();
         services.AddScoped<DevDataSeeder>();
+
+        // Checked at start-up, so a missing or short key fails there and not on the first login.
+        services.AddOptions<JwtOptions>()
+            .Bind(configuration.GetSection(JwtOptions.SectionName))
+            .ValidateDataAnnotations()
+            .ValidateOnStart();
+        services.AddSingleton<IAccessTokenIssuer, JwtAccessTokenIssuer>();
+        services.AddSingleton<IPasswordHasher<User>, PasswordHasher<User>>();
+        services.AddSingleton<IPasswordService, PasswordService>();
 
         // Opens a real connection to SQL Server on every probe.
         services.AddHealthChecks().AddDbContextCheck<AppDbContext>("sqlserver");

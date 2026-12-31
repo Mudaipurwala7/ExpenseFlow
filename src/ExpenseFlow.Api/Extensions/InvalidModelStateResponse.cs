@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.AspNetCore.Mvc.ModelBinding;
@@ -43,7 +44,7 @@ internal static class InvalidModelStateResponse
             {
                 foreach (var error in entry.Errors)
                 {
-                    errors.AddModelError(key, error.ErrorMessage);
+                    errors.AddModelError(JsonNamingPolicy.CamelCase.ConvertName(key), error.ErrorMessage);
                 }
             }
         }

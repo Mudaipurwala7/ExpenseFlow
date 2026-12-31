@@ -9,15 +9,6 @@ namespace ExpenseFlow.Domain.Entities;
 /// </summary>
 public sealed class ExpenseClaim
 {
-    private static readonly Dictionary<ExpenseStatus, ExpenseStatus[]> AllowedTransitions = new()
-    {
-        [ExpenseStatus.Draft] = [ExpenseStatus.Submitted],
-        [ExpenseStatus.Submitted] = [ExpenseStatus.ManagerApproved, ExpenseStatus.Rejected],
-        [ExpenseStatus.ManagerApproved] = [ExpenseStatus.FinanceApproved, ExpenseStatus.Rejected],
-        [ExpenseStatus.FinanceApproved] = [],
-        [ExpenseStatus.Rejected] = [],
-    };
-
     private readonly List<ExpenseLineItem> _lineItems = [];
     private readonly List<ApprovalAuditLog> _auditLogs = [];
 
@@ -83,14 +74,74 @@ public sealed class ExpenseClaim
         return claim;
     }
 
-    /// <summary>Moves the claim to a new status and records who did it.</summary>
-    public void TransitionTo(ExpenseStatus next, Guid actorUserId, string? comment, DateTime utcNow)
+    /// <summary>
+    /// Submitted → ManagerApproved. Only a manager of the claim's department, and never the submitter.
+    /// </summary>
+    public void ManagerApprove(Actor actor, string? comment, DateTime utcNow)
     {
-        if (!AllowedTransitions[Status].Contains(next))
-        {
-            throw new DomainException($"A claim cannot move from {Status} to {next}.");
-        }
+        if (actor.Role != UserRole.Manager)
+            throw new ForbiddenActionException("Only a manager can give manager approval.");
+        EnsureSameDepartment(actor);
+        EnsureNotOwnClaim(actor, "approve");
+        EnsureStatus(ExpenseStatus.Submitted, ExpenseStatus.ManagerApproved);
 
+        TransitionTo(ExpenseStatus.ManagerApproved, actor.UserId, comment, utcNow);
+    }
+
+    /// <summary>ManagerApproved → FinanceApproved. Any finance admin except the submitter.</summary>
+    public void FinanceApprove(Actor actor, string? comment, DateTime utcNow)
+    {
+        if (actor.Role != UserRole.FinanceAdmin)
+            throw new ForbiddenActionException("Only a finance admin can give finance approval.");
+        EnsureNotOwnClaim(actor, "approve");
+        EnsureStatus(ExpenseStatus.ManagerApproved, ExpenseStatus.FinanceApproved);
+
+        TransitionTo(ExpenseStatus.FinanceApproved, actor.UserId, comment, utcNow);
+    }
+
+    /// <summary>
+    /// Submitted or ManagerApproved → Rejected. Managers can reject submitted claims of their own
+    /// department; finance admins can reject at either stage. A comment is mandatory.
+    /// </summary>
+    public void Reject(Actor actor, string comment, DateTime utcNow)
+    {
+        if (string.IsNullOrWhiteSpace(comment))
+            throw new DomainException("A comment is required when rejecting a claim.");
+        if (actor.Role is not (UserRole.Manager or UserRole.FinanceAdmin))
+            throw new ForbiddenActionException("Only a manager or a finance admin can reject a claim.");
+        if (actor.Role == UserRole.Manager) EnsureSameDepartment(actor);
+        EnsureNotOwnClaim(actor, "reject");
+
+        if (Status is not (ExpenseStatus.Submitted or ExpenseStatus.ManagerApproved))
+            throw InvalidTransition(ExpenseStatus.Rejected);
+        if (Status == ExpenseStatus.ManagerApproved && actor.Role == UserRole.Manager)
+            throw new ForbiddenActionException("After manager approval only a finance admin can reject the claim.");
+
+        TransitionTo(ExpenseStatus.Rejected, actor.UserId, comment, utcNow);
+    }
+
+    private void EnsureSameDepartment(Actor actor)
+    {
+        if (actor.DepartmentId != DepartmentId)
+            throw new ForbiddenActionException("The claim belongs to another department.");
+    }
+
+    private void EnsureNotOwnClaim(Actor actor, string verb)
+    {
+        if (actor.UserId == SubmittedByUserId)
+            throw new ForbiddenActionException($"You cannot {verb} your own claim.");
+    }
+
+    private void EnsureStatus(ExpenseStatus required, ExpenseStatus next)
+    {
+        if (Status != required) throw InvalidTransition(next);
+    }
+
+    private InvalidStateTransitionException InvalidTransition(ExpenseStatus next) =>
+        new($"A claim cannot move from {Status} to {next}.");
+
+    private void TransitionTo(ExpenseStatus next, Guid actorUserId, string? comment, DateTime utcNow)
+    {
         _auditLogs.Add(new ApprovalAuditLog(Id, actorUserId, Status, next, comment, utcNow));
         Status = next;
         UpdatedAtUtc = utcNow;

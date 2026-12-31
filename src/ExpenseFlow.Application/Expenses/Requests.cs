@@ -2,12 +2,12 @@ using ExpenseFlow.Domain.Enums;
 
 namespace ExpenseFlow.Application.Expenses;
 
-/// <summary>Payload for submitting a new expense claim. Totals are computed by the server.</summary>
+/// <summary>
+/// Payload for submitting a new expense claim. The submitter and department come from the
+/// authenticated user, and the total is computed by the server.
+/// </summary>
 public sealed record CreateExpenseClaimRequest
 {
-    /// <summary>User submitting the claim. The claim is filed under this user's department.</summary>
-    public Guid SubmittedByUserId { get; init; }
-
     /// <summary>Short description of the claim (max 200 characters).</summary>
     public string? Title { get; init; }
 
@@ -32,6 +32,26 @@ public sealed record CreateExpenseLineItemRequest
 
     /// <summary>Date the expense was incurred (yyyy-MM-dd). Cannot be in the future.</summary>
     public DateOnly? ExpenseDate { get; init; }
+}
+
+/// <summary>Payload for approving a claim.</summary>
+public sealed record ApproveClaimRequest
+{
+    /// <summary>The <c>rowVersion</c> last read with the claim. A stale value returns 409.</summary>
+    public string? RowVersion { get; init; }
+
+    /// <summary>Optional note for the audit trail (max 1000 characters).</summary>
+    public string? Comment { get; init; }
+}
+
+/// <summary>Payload for rejecting a claim.</summary>
+public sealed record RejectClaimRequest
+{
+    /// <summary>The <c>rowVersion</c> last read with the claim. A stale value returns 409.</summary>
+    public string? RowVersion { get; init; }
+
+    /// <summary>Reason for the rejection. Required (max 1000 characters).</summary>
+    public string? Comment { get; init; }
 }
 
 /// <summary>Filters and paging for the claim list.</summary>

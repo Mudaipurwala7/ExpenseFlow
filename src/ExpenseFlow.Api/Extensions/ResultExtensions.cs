@@ -8,27 +8,30 @@ internal static class ResultExtensions
     /// <summary>Maps an application <see cref="Error"/> to the matching problem response.</summary>
     public static ActionResult ToProblem(this ControllerBase controller, Error error)
     {
-        switch (error.Type)
+        if (error.Type == ErrorType.Validation)
         {
-            case ErrorType.Validation:
-                foreach (var (field, messages) in error.ValidationErrors ?? new Dictionary<string, string[]>())
+            foreach (var (field, messages) in error.ValidationErrors ?? new Dictionary<string, string[]>())
+            {
+                foreach (var message in messages)
                 {
-                    foreach (var message in messages)
-                    {
-                        controller.ModelState.AddModelError(field, message);
-                    }
+                    controller.ModelState.AddModelError(field, message);
                 }
+            }
 
-                return controller.ValidationProblem(controller.ModelState);
-
-            case ErrorType.NotFound:
-                return controller.Problem(detail: error.Message, statusCode: StatusCodes.Status404NotFound, title: "Resource not found");
-
-            case ErrorType.Conflict:
-                return controller.Problem(detail: error.Message, statusCode: StatusCodes.Status409Conflict, title: "Conflict");
-
-            default:
-                return controller.Problem(detail: error.Message, statusCode: StatusCodes.Status500InternalServerError);
+            return controller.ValidationProblem(controller.ModelState);
         }
+
+        var statusCode = error.Type switch
+        {
+            ErrorType.Unauthorized => StatusCodes.Status401Unauthorized,
+            ErrorType.Forbidden => StatusCodes.Status403Forbidden,
+            ErrorType.NotFound => StatusCodes.Status404NotFound,
+            _ => StatusCodes.Status500InternalServerError,
+        };
+
+        return controller.Problem(
+            detail: error.Message,
+            statusCode: statusCode,
+            extensions: new Dictionary<string, object?> { ["code"] = error.Code });
     }
 }

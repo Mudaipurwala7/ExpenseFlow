@@ -1,3 +1,4 @@
+using ExpenseFlow.Application.Common;
 using ExpenseFlow.Domain.Exceptions;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
@@ -16,6 +17,27 @@ internal sealed class GlobalExceptionHandler(
     {
         var problem = exception switch
         {
+            ConcurrencyConflictException => new ProblemDetails
+            {
+                Status = StatusCodes.Status409Conflict,
+                Title = "Conflict",
+                Detail = "The record was changed after you last read it. Reload it and try again.",
+                Extensions = { ["code"] = "concurrency_conflict" },
+            },
+            InvalidStateTransitionException transition => new ProblemDetails
+            {
+                Status = StatusCodes.Status409Conflict,
+                Title = "Conflict",
+                Detail = transition.Message,
+                Extensions = { ["code"] = "invalid_state_transition" },
+            },
+            ForbiddenActionException forbidden => new ProblemDetails
+            {
+                Status = StatusCodes.Status403Forbidden,
+                Title = "Forbidden",
+                Detail = forbidden.Message,
+                Extensions = { ["code"] = "action_not_allowed" },
+            },
             DomainException domain => new ProblemDetails
             {
                 Status = StatusCodes.Status400BadRequest,
