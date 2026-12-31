@@ -1,0 +1,50 @@
+using ExpenseFlow.Application.Abstractions;
+using ExpenseFlow.Infrastructure.Persistence;
+using ExpenseFlow.Infrastructure.Persistence.Repositories;
+using ExpenseFlow.Infrastructure.Seeding;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+
+namespace ExpenseFlow.Infrastructure;
+
+public static class DependencyInjection
+{
+    public const string ConnectionStringName = "ExpenseFlow";
+
+    public static IServiceCollection AddInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    {
+        var connectionString = configuration.GetConnectionString(ConnectionStringName);
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            throw new InvalidOperationException(
+                $"Connection string '{ConnectionStringName}' is not configured. For local development run: " +
+                $"dotnet user-secrets set \"ConnectionStrings:{ConnectionStringName}\" \"<connection string>\" " +
+                "--project src/ExpenseFlow.Api (see README).");
+        }
+
+        services.AddDbContext<AppDbContext>(options => options.UseSqlServer(connectionString));
+
+        services.TryAddSingleton(TimeProvider.System);
+        services.AddScoped<IUnitOfWork>(sp => sp.GetRequiredService<AppDbContext>());
+        services.AddScoped<IExpenseClaimRepository, ExpenseClaimRepository>();
+        services.AddScoped<IUserRepository, UserRepository>();
+        services.AddScoped<IExpenseClaimReadStore, ExpenseClaimReadStore>();
+        services.AddScoped<IReferenceNumberGenerator, ReferenceNumberGenerator>();
+        services.AddScoped<DevDataSeeder>();
+
+        // Opens a real connection to SQL Server on every probe.
+        services.AddHealthChecks().AddDbContextCheck<AppDbContext>("sqlserver");
+
+        return services;
+    }
+
+    /// <summary>Applies pending migrations and inserts sample data. Development only.</summary>
+    public static async Task MigrateAndSeedDevelopmentDataAsync(this IServiceProvider services, CancellationToken cancellationToken = default)
+    {
+        await using var scope = services.CreateAsyncScope();
+        await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync(cancellationToken);
+        await scope.ServiceProvider.GetRequiredService<DevDataSeeder>().SeedAsync(cancellationToken);
+    }
+}
